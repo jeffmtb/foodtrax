@@ -15,6 +15,7 @@
 		restoreGroceryItem,
 		type GroceryItem
 	} from '../../lib/grocery-items';
+	import { getDragScrollSpeed } from '../../lib/drag-scroll';
 	import { db } from '../../lib/firebase';
 
 	const itemsRef = collection(db, 'groceryItems');
@@ -29,6 +30,8 @@
 	let undoingDelete = $state(false);
 	let draggedItemId = $state<string | null>(null);
 	let recentlyMovedItemId = $state<string | null>(null);
+	let itemList = $state<HTMLUListElement>();
+	let dragScrollFrame: number | undefined;
 	let dragCandidate: {
 		itemId: string;
 		handle: HTMLElement;
@@ -38,6 +41,7 @@
 		startY: number;
 		started: boolean;
 		changed: boolean;
+		position?: { x: number; y: number };
 		timer?: ReturnType<typeof setTimeout>;
 	} | null = null;
 	let undoTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -79,15 +83,17 @@
 			window.removeEventListener('touchmove', handleReorderTouchMove);
 			window.removeEventListener('scroll', cancelPendingReorder, true);
 			if (dragCandidate?.timer) clearTimeout(dragCandidate.timer);
+			stopDragScroll();
 			if (undoTimeout) clearTimeout(undoTimeout);
 			if (movedItemTimeout) clearTimeout(movedItemTimeout);
 		};
 	});
 
-	function moveItem(itemId: string, targetId: string) {
+	function moveItem(itemId: string, targetId: string, direction?: -1 | 1) {
 		const from = items.findIndex((item) => item.id === itemId);
 		const to = items.findIndex((item) => item.id === targetId);
 		if (from < 0 || to < 0 || from === to) return false;
+		if (direction && Math.sign(to - from) !== direction) return false;
 		const next = [...items];
 		const [item] = next.splice(from, 1);
 		next.splice(to, 0, item);
@@ -185,12 +191,62 @@
 			return;
 		}
 		event.preventDefault();
-		const target = document
-			.elementFromPoint(clientX, clientY)
-			?.closest<HTMLElement>('[data-item-id]')?.dataset.itemId;
-		if (target && moveItem(candidate.itemId, target)) {
+		candidate.position = { x: clientX, y: clientY };
+		moveDraggedItem(candidate, clientX, clientY);
+		if (dragScrollFrame === undefined) {
+			dragScrollFrame = requestAnimationFrame(scrollWhileDragging);
+		}
+	}
+
+	function moveDraggedItem(
+		candidate: NonNullable<typeof dragCandidate>,
+		x: number,
+		y: number,
+		direction?: -1 | 1
+	) {
+		const row = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-item-id]');
+		const target = row?.dataset.itemId;
+		if (
+			row?.parentElement === itemList &&
+			target &&
+			moveItem(candidate.itemId, target, direction)
+		) {
 			candidate.changed = true;
 		}
+	}
+
+	function scrollWhileDragging(time: number, previousTime = time - 1000 / 60) {
+		dragScrollFrame = undefined;
+		const candidate = dragCandidate;
+		const list = itemList;
+		if (!candidate?.position || !list || list.scrollHeight <= list.clientHeight) return;
+
+		const { x, y } = candidate.position;
+		const bounds = list.getBoundingClientRect();
+		const viewport = window.visualViewport;
+		const viewportTop = viewport?.offsetTop ?? 0;
+		const top = Math.max(bounds.top, viewportTop);
+		const bottom = Math.min(bounds.bottom, viewportTop + (viewport?.height ?? window.innerHeight));
+		if (x < bounds.left || x >= bounds.right) return;
+
+		const speed = getDragScrollSpeed(y, top, bottom);
+		if (!speed) return;
+
+		const direction = speed < 0 ? -1 : 1;
+		const elapsedSeconds = Math.min(time - previousTime, 32) / 1000;
+		const scrollTop = list.scrollTop;
+		list.scrollTop += direction * Math.max(1, Math.abs(speed) * elapsedSeconds);
+
+		// Rows continue moving under a stationary finger as the list scrolls.
+		moveDraggedItem(candidate, x, Math.min(Math.max(y, top), bottom - 1), direction);
+		if (list.scrollTop !== scrollTop) {
+			dragScrollFrame = requestAnimationFrame((nextTime) => scrollWhileDragging(nextTime, time));
+		}
+	}
+
+	function stopDragScroll() {
+		if (dragScrollFrame !== undefined) cancelAnimationFrame(dragScrollFrame);
+		dragScrollFrame = undefined;
 	}
 
 	function handleReorderPointerMove(event: PointerEvent) {
@@ -217,6 +273,7 @@
 	function finishReorder() {
 		const candidate = dragCandidate;
 		if (!candidate) return;
+		stopDragScroll();
 		if (candidate.timer) clearTimeout(candidate.timer);
 		dragCandidate = null;
 		if (candidate.started) {
@@ -418,7 +475,7 @@
 	{:else if items.length === 0}
 		<div class="empty-state">Your list is clear. Add your first item above.</div>
 	{:else}
-		<ul class="item-list">
+		<ul class="item-list" class:reordering={draggedItemId !== null} bind:this={itemList}>
 			{#each items as item (item.id)}
 				<li
 					class:checked={item.inCart}
@@ -624,6 +681,9 @@
 		list-style: none;
 		overflow-y: auto;
 		overscroll-behavior-y: contain;
+	}
+	.item-list.reordering {
+		overflow-anchor: none;
 	}
 	.item-list li {
 		min-height: 62px;
